@@ -1,822 +1,269 @@
-# GAStoKITA Data Transformation Documentation
+# GAStoKITA – Stage 2: Data Transformation Documentation
 
-# 1. Transformation Input and Processing Specification
+## Objective
 
-## 1. Input Source
+The Transformation Stage prepares the CSV files produced by the Extraction Stage for analytics and the subsequent Loading Stage. The current `transformation.py` validates input-file availability and required columns, selects required fields, removes rows with null configured key values, converts date fields to UTC-aware datetimes, filters records to a rolling seven-day window, and generates six analytical CSV outputs. It does not load data into a database.
 
-**Input staging area:** `raw_data`
+## 1. Input Sources and Required Schema
 
-**Input format:** CSV files produced by the Extraction Stage.
+The script reads seven files from `raw_data/` using Pandas `read_csv()`.
 
-**Expected input files used by this transformation:**
-
-| Input file | Purpose |
-|---|---|
-| `raw_data/sale.csv` | Fuel sales transactions |
-| `raw_data/oil_sale.csv` | Oil/non-fuel sales transactions |
-| `raw_data/expense.csv` | Operational expense records |
-
-The Transformation Stage receives the CSV outputs produced by the Extraction Stage. It does **not** connect to or re-extract data from the PostgreSQL source system. The Extraction Stage documents that its output is written to `raw_data` and handed to the Transformation Stage. 
-
-The transformation code does not receive or read an extraction `run_id` from the handover package. The analytics process creates its own transformation/analytics run ID in the form:
-
-```text
-ANLYT-XXXXXXXX
-```
-
-where `XXXXXXXX` is an uppercase eight-character UUID fragment.
-
-### Batch Window
-
-The transformation calculates a rolling seven-day analytical window:
-
-```text
-week_start = current UTC timestamp - 7 days
-```
-
-Records are included when their transaction/expense timestamp is greater than or equal to `week_start`.
-
-The actual computation is scheduled every **Sunday at 12:00 AM** by APScheduler.
-
-### Batch Processing Method
-
-**Technology:**
-
-- Python
-- Pandas
-- APScheduler
-- CSV files
-
-The process runs as a background scheduler inside the Python process. The host and Python process must remain active for the scheduled job to execute.
-
-The scheduled job calls:
-
-```text
-compute_analytics()
-```
-
-The processing sequence is:
-
-1. Verify that the required raw CSV files exist.
-2. Verify that each required input file contains the expected columns.
-3. Select only the columns required by the transformation.
-4. Drop records whose `id` is null.
-5. Write the prepared datasets to `transformed/`.
-6. Read the prepared datasets.
-7. Convert timestamp fields to UTC-aware datetime values.
-8. Select records from the most recent seven-day window.
-9. Calculate weekly net-profit analytics.
-10. Calculate weekly attendant rankings.
-11. Write the analytical summaries to `analytics_output/`.
-12. Append an audit record to `logs/transformation.log` for each analytical output.
-
-### Rerun and Idempotency
-
-The output files are written using fixed filenames:
-
-```text
-analytics_output/weekly_net_profit_summary.csv
-analytics_output/weekly_attendant_rankings.csv
-```
-
-Therefore, a successful rerun replaces the previous analytical CSV files rather than appending duplicate summary rows.
-
-The transformed staging files are also written to fixed filenames:
-
-```text
-transformed/sale.csv
-transformed/oil_sale.csv
-transformed/expense.csv
-```
-
-The implementation is therefore **effectively idempotent for the same raw input files and current seven-day window** because the files are overwritten. However, the process does not store a batch ID in the output filenames and does not preserve historical output versions.
-
-A failed computation is not automatically retried by the code. The scheduler will execute again at the next scheduled Sunday run, or the function can be invoked manually by the operator.
-
----
-
-## 2. Transformation Scope
-
-The transformation explicitly processes three source datasets:
-
-| Dataset | Important input columns | Main use |
+| Input file | Required columns | Purpose |
 |---|---|---|
-| `sale` | `id`, `fuel_id`, `sold_at`, `liters_sold`, `total_amount`, `attendant_name` | Fuel revenue and attendant performance |
-| `oil_sale` | `id`, `oil_product_id`, `sold_at`, `quantity`, `total_amount`, `attendant_name` | Oil revenue and attendant performance |
-| `expense` | `id`, `amount`, `category`, `expense_date` | Weekly operating expenses |
+| `sale.csv` | `id`, `fuel_id`, `sold_at`, `liters_sold`, `total_amount`, `attendant_name` | Fuel sales and transaction details |
+| `oil_sale.csv` | `id`, `oil_product_id`, `sold_at`, `quantity`, `total_amount`, `attendant_name` | Oil-product sales and transaction details |
+| `fuel.csv` | `id`, `name` | Fuel reference names |
+| `oil_product.csv` | `id`, `brand`, `name`, `cost` | Oil-product names and unit cost |
+| `fuel_sale_batch.csv` | `sale_id`, `batch_id`, `liters_consumed` | Fuel sale-to-batch allocation and consumed volume |
+| `fuel_batch.csv` | `id`, `fuel_id`, `cost_per_liter` | Fuel batch cost information |
+| `expense.csv` | `id`, `amount`, `category`, `expense_date` | Recorded expenses |
 
-The transformation performs:
+The configured null-check keys are `id` for `sale`, `oil_sale`, `fuel`, `oil_product`, `fuel_batch`, and `expense`; `sale_id` is used for `fuel_sale_batch`. The code only removes rows where these configured fields are null. It does not verify key uniqueness. In particular, `sale_id` in the batch-allocation file is not checked for uniqueness, which is important because a sale may be allocated across multiple batches.
 
-- Schema validation
-- Required-column selection
-- Null-ID removal
-- Date/time standardization to UTC-aware datetimes
-- Seven-day filtering
-- Revenue aggregation
-- Expense aggregation
-- Net-profit calculation
-- Net-margin calculation
-- Attendant-level aggregation and ranking
-- CSV output generation
-- Transformation audit logging
+If any expected file is missing or any required column is absent, preparation prints an error and returns `False`, causing the analytics run to abort.
 
-No joins between the three source datasets are performed.
+## 2. Data Profiling and Potential Issues
 
-The `fuel_id` and `oil_product_id` fields are preserved in the transformed files but are not used in the current analytics calculations.
+The current code performs structural checks but does not create a separate profiling report or calculate issue counts and percentages. The following are potential issues to profile in the source files:
 
----
-
-## 3. Dependencies and Assumptions
-
-The transformation depends on the Extraction Stage having produced the following files:
-
-```text
-raw_data/sale.csv
-raw_data/oil_sale.csv
-raw_data/expense.csv
-```
-
-The implementation assumes:
-
-1. The raw CSV files exist before `compute_analytics()` begins.
-2. Each required CSV contains all columns declared in `REQUIRED_SCHEMA`.
-3. The `id` column identifies a record and is required for the transformed staging file.
-4. `sale.sold_at` and `oil_sale.sold_at` contain values that Pandas can convert to UTC-aware timestamps.
-5. `expense.expense_date` contains values that Pandas can convert to UTC-aware timestamps.
-6. `total_amount` and `amount` contain numeric values suitable for summation.
-7. `attendant_name` can be used as the grouping key for attendant rankings.
-8. The rolling seven-day window is the intended business reporting period.
-9. The raw files represent the latest extraction handover available to the transformation process.
-
-The current implementation does not implement lookup-table processing, foreign-key validation, late-arriving-data reconciliation, or quarantine storage.
-
-
-
-# 2. Data Profiling and Issue Identification
-
-The current implementation performs limited profiling as part of the transformation rather than maintaining a separate profiling report.
-
-The code explicitly checks for:
-
-- Missing raw files.
-- Missing required columns.
-- Null values in the `id` field.
-
-The code does **not** calculate a separate percentage of affected records, duplicate counts, invalid numeric-value counts, or outlier statistics before transformation.
-
-| Table/File | Column | Issue Type | Detection in Code | Treatment |
-|---|---|---|---|---|
-| `sale.csv` | Required columns | Missing schema fields | Checks `REQUIRED_SCHEMA["sale"]` | Stop transformation before analytics |
-| `oil_sale.csv` | Required columns | Missing schema fields | Checks `REQUIRED_SCHEMA["oil_sale"]` | Stop transformation before analytics |
-| `expense.csv` | Required columns | Missing schema fields | Checks `REQUIRED_SCHEMA["expense"]` | Stop transformation before analytics |
-| `sale.csv` | `id` | Null identifier | `dropna(subset=["id"])` | Remove from transformed file |
-| `oil_sale.csv` | `id` | Null identifier | `dropna(subset=["id"])` | Remove from transformed file |
-| `expense.csv` | `id` | Null identifier | `dropna(subset=["id"])` | Remove from transformed file |
-| Sales timestamps | `sold_at` | Date/time representation | `pd.to_datetime(..., utc=True)` | Convert to UTC-aware datetime |
-| Expenses | `expense_date` | Date/time representation | `pd.to_datetime(..., utc=True)` | Convert to UTC-aware datetime |
-
-### Important Implementation Limitation
-
-The Lab 4 specification requires rejected records to be counted and logged. The current code removes null-ID records with `dropna()` but does not count those removed rows separately.
-
-The audit report initializes:
-
-```text
-rejected_records = 0
-```
-
-and never updates this value when null-ID records are removed.
-
-Therefore, the current implementation does **not yet provide complete rejection accounting** for null-ID records. This should be treated as a known documentation/code gap rather than claiming that rejected records are fully tracked.
-
-The transformation also does not explicitly detect or remove duplicate IDs.
-
-
-
-# 3. Data Cleaning Rules
-
-## Cleaning Rule C-01 — Required Schema Validation
-
-| Field | Specification |
+| Potential issue | Current handling |
 |---|---|
-| Rule ID | `C-01` |
-| Target | `sale`, `oil_sale`, `expense` input files |
-| Condition | One or more required columns are absent |
-| Action | Print an error and abort the analytics computation |
-| Justification | Analytics cannot safely proceed when required input fields are unavailable |
+| Missing input file | Stops preparation |
+| Missing required column | Stops preparation and displays missing column names |
+| Null configured key | Drops the affected row |
+| Invalid date/time value | UTC datetime conversion may raise an exception |
+| Duplicate identifiers | Not checked |
+| Missing non-key values | Generally retained; no comprehensive null handling |
+| Negative or out-of-range amounts, costs, liters, or quantities | Not checked |
+| Unmatched foreign-key/reference IDs | Joins are performed, but unmatched relationships are not comprehensively reported |
+| Missing or inconsistent attendant names | Not normalized or validated |
 
-The required schemas are:
+For a complete profiling report, measure row counts, null counts, duplicate counts, invalid dates, invalid numeric values, and unmatched references directly from the seven input CSVs. The current script does not calculate these measurements, so actual counts must not be inferred from its output.
 
-```text
-sale:
-id, fuel_id, sold_at, liters_sold, total_amount, attendant_name
+## 3. Implemented Cleaning Rules
 
-oil_sale:
-id, oil_product_id, sold_at, quantity, total_amount, attendant_name
-
-expense:
-id, amount, category, expense_date
-```
-
-## Cleaning Rule C-02 — Remove Records Without IDs
-
-| Field | Specification |
-|---|---|
-| Rule ID | `C-02` |
-| Target | `sale.id`, `oil_sale.id`, `expense.id` |
-| Condition | `id` is null |
-| Action | Drop the record from the transformed CSV |
-| Justification | The transformation requires an identifiable transaction/expense record for traceability |
-
-Implementation:
-
-```python
-df_raw[cols].dropna(subset=["id"]).copy()
-```
-
-**Current limitation:** the removed record count is not assigned to `rejected_records` in the audit report.
-
-## Cleaning Rule C-03 — Select Only Required Columns
-
-| Field | Specification |
-|---|---|
-| Rule ID | `C-03` |
-| Target | All three input datasets |
-| Condition | Raw extraction contains columns beyond the transformation contract |
-| Action | Select only the columns declared in `REQUIRED_SCHEMA` |
-| Justification | Produces a predictable transformed staging schema and removes fields not required by this stage |
-
-## Cleaning Rule C-04 — Missing Raw File Handling
-
-| Field | Specification |
-|---|---|
-| Rule ID | `C-04` |
-| Target | Required raw CSV files |
-| Condition | Expected file does not exist |
-| Action | Print an error and return `False`; analytics computation stops |
-| Justification | Prevents analytics from being calculated from an incomplete input handover |
-
-### Duplicate Handling
-
-The current code does **not** implement duplicate detection or duplicate removal.
-
-Consequently, duplicate transaction IDs in the raw files can remain in the transformed files and can contribute to the analytics aggregates.
-
-
-
-# 4. Standardization and Data Type Rules
-
-## S-01 — UTC Timestamp Standardization
-
-The transformation converts the relevant date/time columns using Pandas:
-
-```python
-pd.to_datetime(column, utc=True)
-```
-
-| Rule ID | Column | Standard | Failure Behavior |
+| Rule | Target | Condition | Action |
 |---|---|---|---|
-| `S-01` | `sale.sold_at` | UTC-aware datetime | Exception causes analytics section to fail |
-| `S-01` | `oil_sale.sold_at` | UTC-aware datetime | Exception causes analytics section to fail |
-| `S-01` | `expense.expense_date` | UTC-aware datetime | Exception causes analytics section to fail |
+| C-01: File availability | All seven raw files | Expected file does not exist | Print an error and stop preparation |
+| C-02: Schema check | Each raw file | Required column is missing | Print missing columns and stop preparation |
+| C-03: Column selection | Each raw file | Column is not listed in `REQUIRED_SCHEMA` | Exclude it from the prepared file |
+| C-04: Null-key removal | Configured key field for each file | Key value is null | Drop the row |
 
-The current process does not explicitly define a fallback value for an unparseable timestamp. Conversion errors are handled by the surrounding `try` block for the analytics computation and are recorded in the transformation audit log.
+Prepared files are written to `transformed/` using the same base filenames. The script does not currently implement deduplication, general null handling, text normalization, numeric range validation, foreign-key validation, or rejected-record quarantine. The audit field `rejected_records` remains `0`; it is not updated to reflect rows removed by C-04.
 
-## S-02 — Numeric Aggregation
+## 4. Date and Numeric Standardization
 
-The code explicitly converts the final revenue/expense aggregate values to Python `float` values before writing the summary:
+The script converts `sale.sold_at`, `oil_sale.sold_at`, and `expense.expense_date` with `pd.to_datetime(..., utc=True)`. These UTC-aware values are used to filter the reporting window. Peak-hour and demand-heatmap calculations convert sales timestamps to `Asia/Manila` before extracting local hour and weekday.
 
-```python
-float(...)
-```
+Calculations use Pandas aggregation and arithmetic. Many monetary and percentage outputs are rounded to two decimal places. The script does not explicitly enforce numeric types or validate numeric ranges for every input column before calculation.
 
-The summary monetary values are rounded to two decimal places:
+## 5. Reporting Window
 
-```python
-round(value, 2)
-```
+At the beginning of `compute_analytics()`, `now` is the current UTC timestamp and `week_start` is seven days before `now`. The script selects fuel sales with `sold_at >= week_start`, oil sales with `sold_at >= week_start`, and expenses with `expense_date >= week_start`.
 
-The output therefore uses two decimal places for:
+This is a rolling seven-day period, not a fixed Monday-to-Sunday calendar week. No explicit upper-bound filter is applied. `summary_date` is the UTC calendar date on which the computation runs. For hourly and weekday analytics, timestamps are converted to Philippine time (`Asia/Manila`).
 
-- `fuel_revenue`
-- `oil_revenue`
-- `total_revenue`
-- `total_expenses`
-- `net_profit`
-- `net_margin_percent`
+## 6. Analytical Transformations and Outputs
 
-The source numeric columns themselves are not explicitly cast to a fixed decimal type before aggregation.
+The helper `_save_and_log()` executes each metric calculation, writes its DataFrame to a CSV file, and appends an individual audit entry. Each metric is handled separately; an exception in one metric is logged and does not automatically prevent later metric functions from being attempted.
 
-## S-03 — Text Standardization
+### 6.1 Weekly Net Profit Summary
 
-No text casing, trimming, or character normalization is implemented.
+**Output:** `analytics_output/weekly_net_profit_summary.csv`
 
-For example, `attendant_name` values are grouped using their values as supplied in the transformed CSV. Differences such as `"John"` and `"john"` are therefore treated as different grouping keys.
+One summary row is generated with these fields:
 
-## S-04 — Conversion Failure Handling
-
-A conversion or calculation exception causes the relevant analytics computation to be marked:
-
-```text
-status = FAILED
-validation_results = FAIL
-```
-
-The exception text is stored in:
-
-```text
-error_message
-```
-
-
-
-# 5. Business Transformation Rules
-
-## B-01 — Weekly Fuel Revenue
-
-**Input:** `recent_sales.total_amount`
-
-**Logic:**
-
-```text
-fuel_revenue = SUM(sale.total_amount)
-```
-
-Only fuel sales within the rolling seven-day window are included.
-
-## B-02 — Weekly Oil Revenue
-
-**Input:** `recent_oil.total_amount`
-
-**Logic:**
-
-```text
-oil_revenue = SUM(oil_sale.total_amount)
-```
-
-Only oil sales within the rolling seven-day window are included.
-
-## B-03 — Total Revenue
-
-**Input:** `fuel_revenue`, `oil_revenue`
-
-**Logic:**
-
-```text
-total_revenue = fuel_revenue + oil_revenue
-```
-
-## B-04 — Weekly Operating Expenses
-
-**Input:** `recent_expenses.amount`
-
-**Logic:**
-
-```text
-total_expenses = SUM(expense.amount)
-```
-
-Only expenses whose `expense_date` is within the rolling seven-day window are included.
-
-## B-05 — Weekly Net Profit
-
-**Input:** `total_revenue`, `total_expenses`
-
-**Logic:**
-
-```text
-net_profit = total_revenue - total_expenses
-```
-
-## B-06 — Net Margin
-
-**Input:** `net_profit`, `total_revenue`
-
-**Logic:**
-
-```text
-net_margin_percent = (net_profit / total_revenue) * 100
-```
-
-If `total_revenue` is zero, the implementation sets `net_margin_percent` to `0.0` to avoid division by zero.
-
-## B-07 — Weekly Transaction Count
-
-**Input:** recent fuel and oil sales
-
-**Logic:**
-
-```text
-total_transactions = len(recent_sales) + len(recent_oil)
-```
-
-## B-08 — Attendant Fuel Aggregation
-
-Fuel sales are grouped by `attendant_name`.
-
-The following measures are calculated:
-
-```text
-fuel_revenue      = SUM(total_amount)
-fuel_transactions = COUNT(id)
-liters_sold       = SUM(liters_sold)
-```
-
-## B-09 — Attendant Oil Aggregation
-
-Oil sales are grouped by `attendant_name`.
-
-The following measures are calculated:
-
-```text
-oil_revenue       = SUM(total_amount)
-oil_transactions  = COUNT(id)
-oil_quantity      = SUM(quantity)
-```
-
-## B-10 — Attendant Combined Revenue
-
-Fuel and oil attendant summaries are merged using an outer join on:
-
-```text
-attendant_name
-```
-
-Missing values after the merge are filled with zero.
-
-Then:
-
-```text
-total_revenue = fuel_revenue + oil_revenue
-```
-
-## B-11 — Attendant Transaction Count
-
-```text
-total_transactions = fuel_transactions + oil_transactions
-```
-
-## B-12 — Attendant Ranking
-
-Attendants are sorted by `total_revenue` in descending order.
-
-Ranks are then assigned sequentially:
-
-```text
-1, 2, 3, ...
-```
-
-The ranking is based on total revenue, not transaction count, liters, or oil quantity.
-
-### Analytics Outputs
-
-The transformation generates two business-ready CSV summaries:
-
-1. `weekly_net_profit_summary.csv`
-2. `weekly_attendant_rankings.csv`
-
-
-
-# 6. Transformed Data Contract and Naming Convention
-
-## 1. Transformed Staging Files
-
-The transformation creates:
-
-| Output file | Purpose |
+| Field | Calculation |
 |---|---|
-| `transformed/sale.csv` | Cleaned fuel sales records |
-| `transformed/oil_sale.csv` | Cleaned oil sales records |
-| `transformed/expense.csv` | Cleaned expense records |
+| `summary_date` | UTC date of the run |
+| `fuel_revenue` | Sum of recent fuel-sale `total_amount` |
+| `oil_revenue` | Sum of recent oil-sale `total_amount` |
+| `total_revenue` | Fuel revenue + oil revenue |
+| `total_expenses` | Sum of recent expense `amount` |
+| `net_profit` | Total revenue − recorded expenses |
+| `net_margin_percent` | Net profit / total revenue × 100; zero if revenue is not positive |
+| `total_transactions` | Count of recent fuel and oil sales combined |
 
-### `transformed/sale.csv`
+Monetary and percentage values are rounded to two decimals. **Interpretation limitation:** this `net_profit` calculation subtracts recorded expenses but does not subtract the COGS calculated in the separate product-margin output. It should be described as revenue less recorded expenses, not necessarily complete accounting net profit.
 
-| Column | Source | Purpose |
-|---|---|---|
-| `id` | `sale.id` | Fuel sale identifier |
-| `fuel_id` | `sale.fuel_id` | Fuel product identifier |
-| `sold_at` | `sale.sold_at` | Fuel sale timestamp |
-| `liters_sold` | `sale.liters_sold` | Volume sold |
-| `total_amount` | `sale.total_amount` | Fuel sale amount |
-| `attendant_name` | `sale.attendant_name` | Attendant identifier/name |
+### 6.2 Weekly Attendant Rankings
 
-### `transformed/oil_sale.csv`
+**Output:** `analytics_output/weekly_attendant_rankings.csv`
 
-| Column | Source | Purpose |
-|---|---|---|
-| `id` | `oil_sale.id` | Oil sale identifier |
-| `oil_product_id` | `oil_sale.oil_product_id` | Oil product identifier |
-| `sold_at` | `oil_sale.sold_at` | Oil sale timestamp |
-| `quantity` | `oil_sale.quantity` | Quantity sold |
-| `total_amount` | `oil_sale.total_amount` | Oil sale amount |
-| `attendant_name` | `oil_sale.attendant_name` | Attendant identifier/name |
+Fuel sales are grouped by `attendant_name` to calculate `fuel_revenue`, `fuel_transactions`, and `liters_sold`. Oil sales are grouped by attendant to calculate `oil_revenue`, `oil_transactions`, and `oil_quantity`. The grouped results are outer-joined by attendant name, and missing values are filled with zero.
 
-### `transformed/expense.csv`
+The script calculates `total_revenue` (fuel plus oil revenue), `total_transactions` (fuel plus oil transaction counts), assigns sequential `rank` values after sorting by `total_revenue` descending, and adds `summary_date`.
 
-| Column | Source | Purpose |
-|---|---|---|
-| `id` | `expense.id` | Expense identifier |
-| `amount` | `expense.amount` | Expense amount |
-| `category` | `expense.category` | Expense category |
-| `expense_date` | `expense.expense_date` | Expense date |
+Output columns: `attendant_name`, `fuel_revenue`, `fuel_transactions`, `liters_sold`, `oil_revenue`, `oil_transactions`, `oil_quantity`, `total_revenue`, `total_transactions`, `rank`, `summary_date`.
 
-## 2. Analytics Output Contract
+If there are no recent fuel or oil sales, an empty CSV with these headers is written and logged as `PASS (EMPTY_WINDOW)`.
 
-### `weekly_net_profit_summary.csv`
+### 6.3 Weekly Fuel Consumption Share
 
-The output contains one summary row for the current transformation run.
+**Output:** `analytics_output/weekly_consumption_share.csv`
 
-| Column | Description |
+Recent fuel sales are grouped by `fuel_id`, summing `liters_sold` and `total_amount`. The grouped data is left-joined with `fuel.csv` to obtain the fuel name; unmatched names are labeled `Unknown Fuel`.
+
+Output fields: `summary_date`, `fuel_id`, `fuel_name`, `liters_sold`, `revenue`, `volume_share_percent`, `revenue_share_percent`.
+
+`volume_share_percent` is a fuel type's liters sold divided by total fuel liters sold, multiplied by 100. `revenue_share_percent` is its revenue divided by total fuel revenue, multiplied by 100. Percentages are rounded to two decimals. If there are no recent fuel sales, an empty CSV with the expected columns is written.
+
+### 6.4 Weekly Profit Margins
+
+**Output:** `analytics_output/weekly_profit_margins.csv`
+
+This output calculates revenue, cost of goods sold (COGS), gross profit, and margin for fuel and oil products.
+
+**Fuel COGS:** `fuel_sale_batch.csv` is inner-joined with `fuel_batch.csv` using `batch_id` and the batch table's `id`. Each allocation's COGS is `liters_consumed * cost_per_liter`. Allocation COGS is summed by `sale_id`, joined to recent fuel sales, and missing sale-level COGS is filled with zero. Fuel sales are then grouped by `fuel_id` for revenue and COGS and joined with `fuel.csv` for the fuel name.
+
+**Oil COGS:** Recent oil sales are left-joined with `oil_product.csv` using `oil_product_id` and product `id`. Line COGS is `quantity * cost`, with missing cost filled with zero. The product label combines `brand` and `name`; missing names use the fallback `Unknown Oil` as coded. Data is grouped by product to calculate revenue and COGS.
+
+For both categories, `gross_profit = revenue - cogs` and `margin_percent = gross_profit / revenue * 100`, or zero when revenue is not positive.
+
+Output fields: `summary_date`, `category`, `product_name`, `revenue`, `cogs`, `gross_profit`, `margin_percent`.
+
+Monetary and percentage values are rounded to two decimals. Important limitations: the inner join excludes fuel allocation rows without a matching batch record; a fuel sale with no resulting COGS match receives zero COGS. Oil COGS uses the `cost` value in the extracted oil-product reference file, not a historical cost snapshot captured at the time of sale. These cases may overstate gross profit and margin if costs are missing or unmatched.
+
+### 6.5 Weekly Peak Hours
+
+**Output:** `analytics_output/weekly_peak_hours.csv`
+
+Fuel sales contribute their timestamp, amount, and liters sold. Oil sales contribute their timestamp and amount, with `liters_sold` set to zero because oil quantity is not fuel volume. Both sets of timestamps are converted to Philippine time and combined, then grouped by local hour.
+
+Output fields: `summary_date`, `hour_of_day`, `transaction_count`, `total_revenue`, `liters_sold`.
+
+`hour_of_day` ranges from 0 to 23. Transaction count includes both fuel and oil sales; total revenue combines both; liters sold reflects fuel volume only. Revenue and liters are rounded to two decimals, and rows are sorted by hour.
+
+### 6.6 Weekly Demand Heatmap
+
+**Output:** `analytics_output/weekly_demand_heatmap.csv`
+
+The same combined fuel and oil sales records and Philippine-time timestamps are used. Each transaction is assigned `day_of_week` (Monday = 0 through Sunday = 6), `day_name`, and `hour_of_day`. The data is grouped by weekday and hour.
+
+Output fields: `summary_date`, `day_of_week`, `day_name`, `hour_of_day`, `transaction_count`, `total_revenue`.
+
+Transaction count includes fuel and oil sales; total revenue combines both. Revenue is rounded to two decimals, and rows are sorted by weekday and hour.
+
+### 6.7 Analytics Output Inventory
+
+| No. | Output | File |
+|---:|---|---|
+| 1 | Weekly net profit summary | `weekly_net_profit_summary.csv` |
+| 2 | Weekly attendant rankings | `weekly_attendant_rankings.csv` |
+| 3 | Weekly fuel consumption share | `weekly_consumption_share.csv` |
+| 4 | Weekly product profit margins | `weekly_profit_margins.csv` |
+| 5 | Weekly peak hours | `weekly_peak_hours.csv` |
+| 6 | Weekly demand heatmap | `weekly_demand_heatmap.csv` |
+
+All six files are written under `analytics_output/`.
+
+## 7. Prepared Files and Loading-Stage Handover
+
+The seven prepared files written to `transformed/` are `sale.csv`, `oil_sale.csv`, `fuel.csv`, `oil_product.csv`, `fuel_sale_batch.csv`, `fuel_batch.csv`, and `expense.csv`. The six analytics files listed in Section 6.7 are written to `analytics_output/`.
+
+The script uses fixed filenames, so a successful later run overwrites the corresponding file from an earlier run. The Loading Stage should treat these CSVs as transformation outputs and verify their existence and audit status before loading. The transformation script itself does not connect to SQLite, Supabase, or another target database, and it does not create a handover manifest or include a parent extraction run ID.
+
+For empty reporting windows, the calculation functions return DataFrames with defined columns and `_save_and_log()` writes the empty CSV. The helper records `PASS (EMPTY_WINDOW)` rather than treating an empty result as an error.
+
+## 8. Validation and Acceptance Meaning
+
+| Check | Current behavior |
 |---|---|
-| `summary_date` | UTC current date at the start of the analytics run |
-| `fuel_revenue` | Fuel revenue during the seven-day window |
-| `oil_revenue` | Oil revenue during the seven-day window |
-| `total_revenue` | Fuel revenue plus oil revenue |
-| `total_expenses` | Expenses during the seven-day window |
-| `net_profit` | Total revenue minus total expenses |
-| `net_margin_percent` | Net profit as a percentage of total revenue |
-| `total_transactions` | Fuel and oil transaction count |
+| Input-file availability | Stops preparation if a required file is missing |
+| Required columns | Stops preparation if a required column is missing |
+| Null configured keys | Removes affected rows, but does not count them in the audit |
+| Date conversion | Converts three date fields to UTC; conversion errors can stop execution |
+| Metric calculation | Each metric is attempted separately; exceptions are logged as `FAILED` |
+| CSV writing | Successful write sets `SUCCESS` and `PASS` |
+| Empty result | Empty CSV is written and logged as `PASS (EMPTY_WINDOW)` |
 
-### `weekly_attendant_rankings.csv`
+`PASS` means the calculation and CSV write completed without an exception. `PASS (EMPTY_WINDOW)` means the calculation completed and produced no rows for that reporting window. Neither status proves that all data-quality checks passed or that every reference join found a match.
 
-The output contains one row per attendant represented in either fuel or oil sales.
+The code does not implement duplicate checks, numeric range validation, full foreign-key checks, source-to-output reconciliation, input/retained/rejected count reconciliation, rejection-rate thresholds, or quarantine handling. The current implementation also does not enforce an all-or-nothing batch approval across all six analytics outputs.
 
-| Column | Description |
+## 9. Audit Logging and Metadata
+
+Each execution of `compute_analytics()` creates a run ID in the format `ANLYT-` plus eight uppercase hexadecimal characters. `_save_and_log()` creates a separate audit record for each metric, using the same run ID. A normal run therefore attempts six metric-level audit entries.
+
+Audit entries are appended to `logs/transformation.log`. The `logs/` directory is created when an entry is written.
+
+The 12 audit fields are:
+
+| Field | Meaning |
 |---|---|
-| `attendant_name` | Attendant grouping key |
-| `fuel_revenue` | Fuel revenue attributed to attendant |
-| `fuel_transactions` | Fuel transaction count |
-| `liters_sold` | Fuel volume sold |
-| `oil_revenue` | Oil revenue attributed to attendant |
-| `oil_transactions` | Oil transaction count |
-| `oil_quantity` | Oil quantity sold |
-| `total_revenue` | Combined fuel and oil revenue |
-| `total_transactions` | Combined fuel and oil transactions |
-| `rank` | Revenue ranking |
-| `summary_date` | UTC current date at the start of the analytics run |
+| `run_id` | Identifies the analytics execution |
+| `metric_target` | Name of the metric being processed |
+| `start_time` | UTC metric start timestamp |
+| `end_time` | UTC metric end timestamp |
+| `status` | `SUCCESS` or `FAILED` |
+| `records_processed` | Number of rows supplied to that metric |
+| `summaries_generated` | Number of rows written to its output |
+| `rejected_records` | Initialized to zero; not updated by current cleaning logic |
+| `target_dest` | Output CSV path |
+| `validation_results` | `PASS`, `PASS (EMPTY_WINDOW)`, or `FAIL` |
+| `error_message` | `None` or the exception text |
+| `duration_seconds` | Elapsed time for that metric |
 
-## 3. Naming Convention
+`records_processed` is metric-specific: net-profit summary counts recent fuel sales + oil sales + expenses; attendant rankings and profit margins count recent fuel + oil sales; consumption share counts recent fuel sales; peak hours and heatmap count combined recent fuel and oil sales. These are not total raw-file row counts.
 
-- Directories use lowercase descriptive names with underscores where applicable.
-- Transformed CSV filenames use the source dataset name.
-- Analytics filenames use descriptive `snake_case`.
-- Columns use `snake_case`.
-- No surrogate keys are generated.
-- No dimensional-model prefixes such as `dim_` or `fact_` are used.
-- The output files do not contain the transformation `run_id`.
+The log does not include a parent extraction run ID, batch ID, explicit reporting-window boundaries, per-file row counts, rule-version metadata, rejected-row reasons, or one overall status for the complete six-output run. If preparation fails, the function returns before metric-level audit records are created. Date conversion also occurs before the metric wrappers, so a conversion exception may prevent metric-level audit entries.
 
-## 4. Schema Consistency
+## 10. Storage, Retention, and Rejected Data
 
-The transformation checks that all required input columns exist before creating the transformed files.
-
-If one or more required columns are missing, the transformation stops before analytics computation.
-
-Unexpected extra columns are ignored because the code selects only the columns listed in `REQUIRED_SCHEMA`.
-
-
-
-# 7. Transformation Validation and Data Quality Checks
-
-The current implementation performs validation primarily through schema checks and successful completion of the analytics computations.
-
-| Check Name | Target | Purpose | Current Criteria | Severity |
-|---|---|---|---|---|
-| Required file check | `raw_data/*.csv` | Ensure all required inputs exist | All three files must exist | Critical |
-| Required column check | Three raw datasets | Prevent missing fields from entering analytics | Every field in `REQUIRED_SCHEMA` must be present | Critical |
-| ID completeness | Transformed staging files | Remove records without IDs | Null `id` records are dropped | Critical |
-| Timestamp conversion | Sales and expense timestamps | Standardize date/time processing | `pd.to_datetime(..., utc=True)` must succeed | Critical |
-| Net-profit computation | `weekly_net_profit_summary.csv` | Confirm analytical summary can be generated | Summary CSV successfully written | Critical |
-| Attendant ranking computation | `weekly_attendant_rankings.csv` | Confirm ranking summary can be generated | Ranking CSV successfully written when data is available | Critical |
-| Output schema | Analytics CSVs | Ensure expected output fields are generated | DataFrame is constructed with documented columns | Critical |
-| Record reconciliation | Raw vs transformed | Detect silently lost records | **Not fully implemented**; null-ID removals are not counted in `rejected_records` | Critical |
-| Duplicate detection | IDs | Prevent duplicate contributions | **Not implemented** | Critical |
-| Referential integrity | Product/transaction relationships | Detect orphan records | **Not implemented** | Critical |
-| Aggregate reconciliation | Input vs analytical totals | Detect incorrect aggregation | **Not implemented as a separate comparison** | Critical |
-| Negative-value validation | Revenue/expenses | Detect invalid business values | **Not implemented** | Non-critical |
-
-### Validation Status
-
-For each analytics output, the report starts as:
-
-```text
-status = FAILED
-validation_results = PENDING
-```
-
-If the computation and output writing complete successfully, the report becomes:
-
-```text
-status = SUCCESS
-validation_results = PASS
-```
-
-If an exception occurs:
-
-```text
-status = FAILED
-validation_results = FAIL
-```
-
-The current `PASS` status therefore means that the implemented computation and file-writing operations completed successfully. It does not mean that all Lab 4 data-quality requirements have been fully validated.
-
-### Record Reconciliation Limitation
-
-The Lab 4 specification requires a reconciliation relationship for row-level cleaning:
-
-```text
-records_in = records_output + records_rejected
-```
-
-The current code does not maintain the required counts for this equation. Specifically, records removed by `dropna(subset=["id"])` are not added to `rejected_records`.
-
-This is a known implementation gap.
-
-
-
-# 8. Transformation Metadata and Log Specification
-
-The transformation creates one analytics run ID:
-
-```text
-ANLYT-XXXXXXXX
-```
-
-Audit records are appended to:
-
-```text
-logs/transformation.log
-```
-
-## Metadata Fields
-
-| Field | Purpose | Example / format |
-|---|---|---|
-| `run_id` | Identifies the analytics/transformation execution | `ANLYT-7F3A91BC` |
-| `metric_target` | Identifies the analytical output being generated | `weekly_net_profit_summary` |
-| `start_time` | Start of the individual analytical computation | UTC ISO 8601 |
-| `end_time` | End of the individual analytical computation | UTC ISO 8601 |
-| `status` | Result of the computation | `SUCCESS` / `FAILED` |
-| `records_processed` | Number of records included in the seven-day input datasets | Integer |
-| `summaries_generated` | Number of rows generated in the analytical output | Integer |
-| `rejected_records` | Intended count of rejected records | Currently remains `0` in the implementation |
-| `target_dest` | Output CSV path | `analytics_output/weekly_net_profit_summary.csv` |
-| `validation_results` | Analytics validation outcome | `PASS` / `FAIL` / `PENDING` |
-| `error_message` | Exception information when applicable | Error text or `None` |
-| `duration_seconds` | Computation duration | Decimal seconds |
-
-Two audit entries are generated for each successful invocation of `compute_analytics()` under normal conditions:
-
-1. `weekly_net_profit_summary`
-2. `weekly_attendant_rankings`
-
-The same `run_id` is used for both analytical outputs.
-
-### Monitoring and Troubleshooting
-
-The log supports:
-
-- Identifying the transformation run.
-- Identifying which analytical metric failed.
-- Tracking processing duration.
-- Recording output destinations.
-- Recording validation status.
-- Reviewing exception messages.
-- Tracking the number of source records included in the analytical window.
-
-The log is a local text file and is appended to over time.
-
-### Parent Extraction Run
-
-The Lab 4 specification calls for a linked `parent_run_id`. The current code does **not** receive or record the Extraction Stage run ID.
-
-The transformation run is therefore traceable to the raw staging files and its own `run_id`, but it does not currently provide an explicit machine-readable parent extraction run ID.
-
-### Transformation Code Version
-
-A transformation code version is also required by the Lab 4 specification. The current implementation does not record a code or rules version in `transformation.log`.
-
-
-
-# 9. Log Retention, Rejected Data, and Access
-
-| Requirement | Current implementation |
+| Item | Current location and behavior |
 |---|---|
-| Log storage | Local `logs/transformation.log` |
-| Log format | Structured text audit entries |
-| Retention period | No automatic retention/deletion policy |
-| Access | Controlled by permissions on the host filesystem |
-| Archiving | Not implemented |
-| Automatic deletion | Not implemented |
-| Rejected-record storage | No quarantine file/table is implemented |
+| Audit log | `logs/transformation.log`; entries are appended |
+| Prepared files | `transformed/`; fixed filenames are overwritten on later runs |
+| Analytics files | `analytics_output/`; fixed filenames are overwritten on later runs |
+| Rejected records | No quarantine file; null-key rows are dropped and not preserved |
 
-The transformation log should be retained while it is required for monitoring, troubleshooting, auditing, and recovery.
+The code does not define retention, archival, deletion, or access-control policies. A suggested operational policy is to retain logs for at least 30 days, keep prepared and analytics outputs until the corresponding Loading Stage batch is verified, archive historical outputs if trend history is required, and restrict write access to authorized maintainers and the pipeline process. These are recommendations, not automated script behavior.
 
-The current transformation does not create a dedicated quarantine directory.
+## 11. Scheduling and Execution
 
-Records with null IDs are removed from the transformed staging data, but the removed records themselves are not copied to a quarantine file and their count is not recorded in the audit report.
+The script uses APScheduler's `BackgroundScheduler` and configures `compute_analytics()` with a cron trigger for Sunday at 00:00 (12:00 AM). No explicit scheduler timezone is configured, so the scheduler uses its host/environment timezone configuration. Reporting-window calculations use UTC, while peak-hour and heatmap grouping uses Philippine time.
 
-This is a limitation against the Lab 4 requirement that rejected records should be traceable with a rejection reason, batch ID, and rule ID.
+The main program remains active in a loop using `time.sleep(1)`. The Python process and host machine must remain running for the scheduled job to execute. Ctrl+C or a system exit triggers scheduler shutdown.
 
-No unnecessary source data is intentionally written to the transformation log.
+## 12. Handover Decision Rules
 
+The following are recommended operational decisions; they are not implemented as a single automated approval mechanism.
 
+| Condition | Recommended action |
+|---|---|
+| All seven inputs pass structural checks, date conversion succeeds, and all six outputs are generated and reviewed | Approve handover to Loading |
+| An input file or required column is missing | Stop; correct or rerun Extraction |
+| A date conversion or metric calculation fails | Review the error and affected data, correct, then rerun |
+| An output is `PASS (EMPTY_WINDOW)` | Confirm that no records were expected in that metric's reporting window |
+| Null-key rows were removed but their count is unknown | Manually profile the input before approval |
+| Duplicate IDs, invalid numeric values, or unmatched references are suspected | Perform additional profiling and resolve issues before loading |
+| One or more metrics fail while others succeed | Do not approve the complete batch until failed outputs are regenerated and all six audit entries are reviewed |
 
-# 10. Transformation Acceptance and Handover Rules
+The script does not calculate a rejection rate because it does not count removed records. Therefore, no numeric rejection-rate threshold is currently implemented.
 
-The transformation stage should only hand analytical outputs to the Load Stage when the required inputs and computations have completed successfully.
+## 13. Common Problems and Mitigation
 
-## Decision Rules
-
-| Overall Condition | Acceptance Decision | Pipeline Action |
+| Problem | Potential impact | Recommended mitigation |
 |---|---|---|
-| Required raw files missing | `REJECTED` | Stop the transformation and correct the extraction handover |
-| Required input columns missing | `REJECTED` | Stop the transformation and resolve the schema mismatch |
-| Timestamp conversion or analytics calculation fails | `REJECTED` | Record the error and stop the affected analytical computation |
-| Net-profit output successfully generated and validated | `APPROVED` for that output | Make `weekly_net_profit_summary.csv` available for Load |
-| Attendant ranking output successfully generated and validated | `APPROVED` for that output | Make `weekly_attendant_rankings.csv` available for Load |
-| Non-critical data-quality concern not checked by the current code | `MANUAL REVIEW` | Review before relying on the affected output |
+| Missing raw file or required column | Preparation aborts | Verify extraction completion, filenames, and schema |
+| Null configured key | Row is removed without a rejection count | Count removed rows and preserve rejected records with reasons |
+| Invalid timestamp | May stop the run before metric audit entries | Validate dates before conversion and quarantine invalid rows |
+| Duplicate transaction | Revenue and transaction counts may be overstated | Add duplicate profiling and a defined deduplication rule |
+| Unmatched fuel or batch reference | Fuel name may be `Unknown Fuel`; fuel COGS may be understated | Validate relationships and report unmatched IDs |
+| Missing fuel allocation or batch cost | Fuel COGS may become zero, overstating gross profit/margin | Reconcile sales with batch allocation and batch-cost data |
+| Missing oil product cost | Oil COGS may become zero | Validate product references and costs |
+| Current oil cost used for historical sales | Historical margin may not reflect sale-time cost | Store and use a sale-time cost snapshot if required |
+| Metric fails but an older CSV remains | Stale output may be mistaken for the latest result | Check audit entries and file timestamps; use run-specific filenames or clear outputs before a run |
+| Fixed filenames reused | Earlier outputs are overwritten | Archive by run ID or reporting date if history is needed |
+| Scheduler host is stopped | Scheduled analytics are skipped | Keep the process active and monitor execution |
+| Partial metric success | Output directory may contain a mixture of current and old files | Require review of all six metric audit entries before loading |
 
-### Current Acceptance Behavior
+## Summary
 
-The code does not implement a separate overall approval workflow.
+The GAStoKITA Transformation Stage reads seven extracted CSV files, validates their presence and required columns, selects required fields, removes rows with null configured keys, and saves prepared files in `transformed/`. It converts relevant date fields to UTC-aware datetimes and filters sales and expenses using a rolling seven-day window.
 
-Instead, each analytical calculation independently reports:
+The script generates six analytical outputs: weekly net profit summary, weekly attendant rankings, weekly fuel consumption share, weekly product profit margins, weekly peak hours, and weekly demand heatmap. The time-based outputs use Philippine local time for hour and weekday grouping. Each metric is exported to a CSV file in `analytics_output/` and receives an individual audit entry in `logs/transformation.log`.
 
-```text
-SUCCESS / PASS
-```
+The process is scheduled for Sunday at 12:00 AM using APScheduler and requires the Python process to remain active. The resulting prepared and analytical CSV files are intended for the separate Loading Stage; this script does not load data into a database.
 
-or:
-
-```text
-FAILED / FAIL
-```
-
-The transformation process itself does not enforce a configurable rejection-rate threshold.
-
-### Handover Package
-
-The intended handover from Transformation to Load consists of:
-
-```text
-transformed/
-    sale.csv
-    oil_sale.csv
-    expense.csv
-
-analytics_output/
-    weekly_net_profit_summary.csv
-    weekly_attendant_rankings.csv
-
-logs/
-    transformation.log
-```
-
-The two files in `analytics_output` are the main business-ready analytical outputs of this stage.
-
-The `transformed/` files are cleaned intermediate datasets retained for downstream processing and traceability.
-
-
-
-# 11. Common Transformation Problems and Mitigation
-
-| Problem | Possible Cause | Impact | Mitigation |
-|---|---|---|---|
-| Required raw file missing | Extraction did not produce a required CSV | Analytics computation cannot start | Run/review the Extraction Stage and verify `raw_data` contents |
-| Required column missing | Source schema changed or extraction output differs from expected schema | Transformation stops | Compare the raw CSV schema with `REQUIRED_SCHEMA` and update the contract/code as appropriate |
-| Null transaction/expense IDs | Missing identifiers in source data | Records are removed from transformed staging | Count and log rejected records; optionally quarantine them |
-| Duplicate IDs | Duplicate source records or repeated extraction data | Revenue and transaction totals may be inflated | Add duplicate detection and deterministic duplicate handling |
-| Invalid timestamp | Source contains an unparseable date/time | Analytics computation fails | Validate timestamps before aggregation and quarantine invalid records |
-| Invalid numeric amount | Revenue or expense field contains invalid data | Aggregate calculation can fail or become unreliable | Add numeric validation and reject/quarantine invalid values |
-| Negative revenue/expense values | Invalid business data | Net profit may be distorted | Add explicit business-rule validation |
-| Inconsistent attendant names | Different casing/whitespace for the same attendant | Rankings may split one attendant into multiple rows | Standardize whitespace/casing before grouping |
-| Missing attendant name | Null or blank attendant value | Attendant ranking may contain an incomplete grouping key | Define a missing-attendant policy and validate it |
-| Late-arriving transactions | Records arrive after a previous weekly run | Historical weekly summaries may change between runs | Re-run the seven-day window or implement a defined lookback/reprocessing policy |
-| Rerun with changed raw files | Extraction output is overwritten | Current analytics may differ from a previous run | Preserve run metadata and source/extraction run IDs |
-| Scheduler process stopped | Python process or host is not running | Scheduled Sunday run does not execute | Run the service in a persistent environment |
-| Output overwritten | Fixed output filenames are reused | Previous summary version is not retained | Add versioned/run-specific output storage if historical snapshots are required |
-| No parent extraction ID | Transformation does not receive extraction metadata | End-to-end lineage is incomplete | Add `parent_run_id` to the handover metadata |
-| No quarantine | Rejected records are dropped without a retained copy | Troubleshooting and auditing are limited | Add a rejected-records/quarantine output with reason and rule ID |
-
-
-
-# Summary
-
-The GAStoKITA Transformation Stage receives CSV files from the Extraction Stage through the `raw_data` staging directory. The current implementation focuses on three datasets: `sale`, `oil_sale`, and `expense`.
-
-The process first validates the presence of the required files and columns, selects the transformation-specific columns, and removes records with null IDs. It then standardizes timestamps to UTC, applies a rolling seven-day window, and produces two analytical outputs:
-
-```text
-analytics_output/weekly_net_profit_summary.csv
-analytics_output/weekly_attendant_rankings.csv
-```
-
-The weekly net-profit summary calculates fuel revenue, oil revenue, total revenue, expenses, net profit, net margin, and transaction count. The attendant ranking summary combines fuel and oil sales by attendant and ranks attendants by total revenue.
-
-The process runs every Sunday at 12:00 AM through APScheduler and writes transformation audit entries to `logs/transformation.log`.
-
-The implementation satisfies the core transformation flow but has several known gaps against the full Lab 4 documentation requirements: rejected null-ID records are not counted or quarantined, duplicate detection is not implemented, comprehensive business/data-quality validation is not implemented, the extraction parent run ID is not carried forward, and code/rule version metadata is not recorded.
-
-These limitations should be treated as implementation considerations for future enhancement rather than documented as features that the current code already provides.
-
-The Transformation Stage produces the cleaned intermediate files, analytical CSV outputs, and audit logs required to support handover to the Load Stage. The Load Stage itself is outside the scope of this implementation.
+The implementation provides basic structural checks, null-key removal, date conversion, metric calculations, CSV export, and per-metric audit logging. It does not yet provide comprehensive profiling, duplicate and numeric validation, complete relationship checks, rejected-record counting, quarantine storage, parent extraction lineage, or batch-level approval. These limitations should be considered when reviewing the outputs before Loading.
