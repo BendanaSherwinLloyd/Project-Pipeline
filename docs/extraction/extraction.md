@@ -2,340 +2,310 @@
 
 # 1. Data Source and Extraction Specification
 
-## 1. Source System
+## 1.1 Source System
 
 **Source system:** GAStoKITA Point-of-Sale and Business Intelligence System for U-Fuel
 
-**Purpose:** GAStoKITA supports fuel station cashier operations and provides operational data used for business analytics. The extraction process retrieves data from the operational database so it can be prepared for analytics in a later pipeline stage.
+**Purpose:** The extraction stage retrieves operational records from the local GAStoKITA SQLite database and exports them as CSV files for the subsequent transformation stage.
 
-### 2. Source Database
-Database Management System: Supabase PostgreSQL
-Source: GAStoKITA Operational Database
-File format: CSV
+## 1.2 Source Database
 
-## 3. Extraction Method
+- **Database management system:** SQLite
+- **Database file:** `gastokita.db`
+- **Connection mode:** Read-only (`mode=ro`)
+- **Staging directory:** `handover/`
+- **Manifest file:** `handover/extraction_manifest.json`
+- **Audit log:** `logs/extraction.log`
 
-The current extraction method is **full-table extraction**.
+The script expects `gastokita.db` to be accessible from its working directory. It does not connect to Supabase or PostgreSQL.
 
-For every configured source table, the script executes a query equivalent to:
+## 1.3 Extraction Method
+
+The script performs a full-table extraction for each configured source table using a query equivalent to:
 
 ```sql
-SELECT * FROM table_name;
+SELECT * FROM "table_name";
 ```
 
-The result is loaded into a Pandas DataFrame and exported as a CSV file. The script does not currently apply a date filter, select only a subset of columns, or perform incremental extraction.
+The query result is loaded into a Pandas DataFrame and exported to a table-specific CSV file. No date filter, incremental watermark, or selected-column projection is applied.
 
-The extraction process uses the following technologies:
+Technologies used by the implementation:
 
 - Python
-- SQLModel / SQLAlchemy for database connectivity
-- Pandas for loading query results and writing CSV files
-- `python-dotenv` for environment configuration
+- SQLite (`sqlite3`, included with Python)
+- Pandas for reading query results and writing CSV files
 - APScheduler for scheduled execution
 
-### Extraction Schedule
+## 1.4 Extraction Schedule
 
-The script configures APScheduler to run the extraction every **Sunday at 12:00 AM**.
+The extraction service is configured to run **every Sunday at 12:00 AM (midnight), Asia/Manila time**.
 
-The scheduler runs inside the Python process. Therefore, the machine or environment running `extract.py` must remain active and the script must remain running for the scheduled extraction to occur.
+The scheduler runs inside the Python process. The computer and Python process must remain active at the scheduled time. When the script starts, it also performs one extraction immediately before starting the scheduler.
 
-## 4. Extraction Scope
+## 1.5 Extraction Scope
 
-The current `SOURCE_TABLES` list contains the following tables:
+The configured `SOURCE_TABLES` list contains nine tables:
 
-| Source table | General purpose in the pipeline |
+| Source table | General purpose |
 |---|---|
 | `sale` | Fuel sales transaction records |
 | `oil_sale` | Oil and non-fuel product sales records |
 | `fuel` | Fuel product reference information |
 | `oil_product` | Oil product reference information |
 | `fuel_sale_batch` | Links fuel sales to the inventory batches consumed |
-| `fuel_batch` | Fuel inventory batch information, including cost-related data |
-| `expense` | Operational expense records |
-| `restockLog` | Fuel or inventory restocking records, depending on the source schema |
+| `fuel_batch` | Fuel inventory batch information and cost data |
+| `expense` | Expense records |
+| `restockLog` | Fuel restocking records |
 | `oil_restock_log` | Oil product restocking records |
 
-It extracts all columns and all records returned by each source table query. The timestamp fields in `sale` and `oil_sale` are used to report the minimum and maximum timestamps found in the extracted data when those fields are present.
+All columns and rows returned by each `SELECT *` query are written to the corresponding CSV. The extraction code does not rename columns or transform their values.
 
-## 5. Source Limitations and Assumptions
+## 1.6 Source Assumptions and Limitations
 
-The current implementation has the following limitations and assumptions:
-
-1. The configured database URL is valid and has permission to read the listed tables.
-2. Each configured table exists and can be queried.
-3. The extraction uses `SELECT *`, so it retrieves the complete table schema and contents. Changes to source schemas may affect the resulting CSV structure.
-4. No incremental timestamp filtering is applied. Large source tables may therefore take longer to extract and produce larger CSV files.
-5. The extraction process depends on the Python process remaining active for the scheduled run.
-6. The CSV files use fixed names and are overwritten when the script runs again. The output files are not currently separated by run ID.
-7. The script does not currently implement automatic retries, incremental checkpoints, or a separate quarantine location for failed data.
-
----
-
-# Source Tables and Column Specification
-
-The extraction script retrieves every column from each configured table using `SELECT *`. The following tables identify the source entities and the fields relevant to understanding the analytics pipeline. Actual column names and data types are inherited from the source database schema; they are not explicitly projected or converted by the extraction script.
-
-The column examples below describe relevant source data based on the pipeline's intended use. They should be verified against the current Supabase schema. The extraction code itself does not enforce these column definitions.
-
-## 1. `sale`
-
-| Relevant column | Purpose |
-|---|---|
-| `id` | Identifies a fuel sale record |
-| `fuel_id` | Identifies the fuel product sold |
-| `pump_id` | Identifies the pump associated with the transaction, if present |
-| `attendant_name` | Identifies the attendant associated with the sale, if present |
-| `sold_at` | Records the sale date and time |
-| `liters_sold` | Records the fuel volume sold |
-| `total_amount` | Records the sale amount |
-
-**Reason for inclusion:** Provides fuel transaction information for sales, demand, peak-hour, and attendant-related analysis.
-
-## 2. `oil_sale`
-
-| Relevant column | Purpose |
-|---|---|
-| `id` | Identifies an oil sale record |
-| `oil_product_id` | Identifies the oil product sold |
-| `sold_at` | Records the transaction date and time |
-| `quantity` | Records the quantity sold |
-| `total_amount` | Records the transaction amount |
-| `attendant_name` | Identifies the attendant, if present |
-
-**Reason for inclusion:** Provides non-fuel product transaction information for product demand, revenue, and attendant-related analysis.
-
-## 3. `fuel`
-
-| Relevant column | Purpose |
-|---|---|
-| `id` | Identifies a fuel product |
-| `name` | Stores the fuel product name |
-
-**Reason for inclusion:** Provides fuel product reference information used to interpret fuel sales.
-
-## 4. `oil_product`
-
-| Relevant column | Purpose |
-|---|---|
-| `id` | Identifies an oil product |
-| `name` | Stores the product name |
-| `brand` | Stores the product brand, if present |
-| `cost` | Stores product cost information, if present |
-
-**Reason for inclusion:** Provides product reference and cost information for oil product analysis.
-
-## 5. `fuel_sale_batch`
-
-| Relevant column | Purpose |
-|---|---|
-| `sale_id` | Identifies the related fuel sale |
-| `batch_id` | Identifies the fuel batch used |
-| `liters_consumed` | Records the volume consumed from the batch |
-
-**Reason for inclusion:** Connects fuel sales to inventory batches and supports cost-related calculations in later stages.
-
-## 6. `fuel_batch`
-
-| Relevant column | Purpose |
-|---|---|
-| `id` | Identifies a fuel inventory batch |
-| `fuel_id` | Identifies the associated fuel product |
-| `cost_per_liter` | Records the batch cost per liter |
-| `liters_initial` | Records the initial volume in the batch |
-
-**Reason for inclusion:** Provides batch-level fuel cost and inventory information.
-
-## 7. `expense`
-
-The script extracts all columns from `expense`. The exact fields and their data types are inherited from the source schema.
-
-**Reason for inclusion:** Provides operational expense information that may be used in later financial analytics.
-
-## 8. `restockLog`
-
-The script extracts all columns from `restockLog`. The exact fields and their data types are inherited from the source schema.
-
-**Reason for inclusion:** Provides records of inventory restocking activity.
-
-## 9. `oil_restock_log`
-
-The script extracts all columns from `oil_restock_log`. The exact fields and their data types are inherited from the source schema.
-
-**Reason for inclusion:** Provides oil product restocking activity and supports later inventory-related analysis.
+1. The `gastokita.db` file exists in the script's working directory and is readable.
+2. All nine configured source tables are expected to exist.
+3. The extraction uses `SELECT *`; source schema changes can therefore change the CSV structure.
+4. The extraction is a full-table dump, not an incremental extraction.
+5. The Python process must remain active for the scheduled extraction to occur.
+6. CSV files use fixed names and are overwritten on subsequent runs.
+7. The extraction does not implement automatic retries or incremental checkpoints.
+8. Rows flagged by quality checks are identified in the manifest for downstream handling; this script does not create a separate quarantine CSV.
 
 ---
 
-# Extraction Validation and Data Quality Checks
+# 2. Source Tables and Column Specification
 
-It performs basic extraction-level checks through successful database querying and CSV writing. It does not yet implement the full set of data-quality checks listed below. The documented checks distinguish between checks currently performed by the code and checks that are recommended for a more complete extraction implementation.
+The script retrieves all columns from each source table. The following required columns are explicitly checked by the code before a table is staged. Other columns present in the SQLite table are also included in the CSV because the query uses `SELECT *`.
 
-| Check name | Target | Purpose | Current implementation / criteria |
-|---|---|---|---|
-| Database connection and query execution | Database connection and each source query | Confirms that the database can be accessed and the query can run | **Implemented indirectly.** A query that raises an exception is recorded as `FAILED`; successful query execution continues to CSV output. |
-| Source table accessibility | Every table in `SOURCE_TABLES` | Confirms that each configured table can be queried | **Implemented indirectly.** A missing or inaccessible table raises an exception and is logged as failed. |
-| CSV output creation | CSV file for each source table | Confirms that the query result can be written to staging | **Implemented.** A successful `to_csv` operation results in a `SUCCESS` status. A file-writing exception is recorded as `FAILED`. |
-| Record count tracking | Query result and CSV output | Records how many rows were returned and extracted | **Implemented as count tracking.** `records_read` and `records_extracted` are both set to the DataFrame row count. A separate source-to-file reconciliation check is not performed. |
-| Timestamp range reporting | `sale.sold_at`, `oil_sale.sold_at` | Reports the observed timestamp range in the extracted records | **Implemented when the mapped timestamp column exists and the DataFrame is not empty.** The range is metadata only; it does not validate a configured date window. |
-| Primary key uniqueness | Source table identifiers | Detects duplicate primary keys | **Not implemented.** The current script does not check uniqueness. |
-| Required identifier completeness | Primary and foreign key columns | Detects missing identifiers | **Not implemented.** The current script does not check null identifiers. |
-| Foreign key relationship validation | Sales, products, and batch relationship tables | Detects unmatched references | **Not implemented.** The current script does not compare foreign key values between tables. |
-| Required column validation | Source schemas | Detects missing or changed fields | **Not implemented as a separate check.** A query using `SELECT *` can succeed even if an expected analytics field is absent. |
-| Extraction interruption / error tracking | Query and CSV operations | Records failures during extraction | **Implemented.** Exceptions are captured in the report, the status becomes `FAILED`, and the validation result becomes `FAIL`. |
+| Source table | Required columns checked by the script |
+|---|---|
+| `sale` | `id`, `fuel_id`, `sold_at`, `liters_sold`, `total_amount` |
+| `oil_sale` | `id`, `oil_product_id`, `sold_at`, `quantity`, `total_amount` |
+| `fuel` | `id`, `name`, `price` |
+| `oil_product` | `id`, `brand`, `name`, `cost`, `price` |
+| `fuel_sale_batch` | `id`, `sale_id`, `batch_id`, `liters_consumed` |
+| `fuel_batch` | `id`, `fuel_id`, `liters_initial`, `liters_remaining`, `cost_per_liter` |
+| `expense` | `id`, `amount`, `category`, `expense_date` |
+| `restockLog` | `id`, `fuel_id`, `liters_added`, `cost` |
+| `oil_restock_log` | `id`, `oil_product_id`, `quantity_added`, `total_cost` |
 
-### Validation Outcome
+The code treats `id` as the primary key for every configured table. It checks the following fields for numeric values:
 
-For each table, the script initially sets the status to `FAILED` and the validation result to `PENDING`. If the query and CSV export complete without raising an exception, the script sets the status to `SUCCESS` and the validation result to `PASS`.
+- `sale`: `id`, `fuel_id`, `liters_sold`, `total_amount`
+- `oil_sale`: `id`, `oil_product_id`, `quantity`, `total_amount`
+- `fuel`: `id`, `price`
+- `oil_product`: `id`, `cost`, `price`
+- `fuel_sale_batch`: `id`, `sale_id`, `batch_id`, `liters_consumed`
+- `fuel_batch`: `id`, `fuel_id`, `liters_initial`, `liters_remaining`, `cost_per_liter`
+- `expense`: `id`, `amount`
+- `restockLog`: `id`, `fuel_id`, `liters_added`, `cost`
+- `oil_restock_log`: `id`, `oil_product_id`, `quantity_added`, `total_cost`
 
-This `PASS` means the current extraction operation completed successfully. It does not mean that the extracted records have passed uniqueness, completeness, relationship, or business-rule validation.
+Timestamp validation and extraction-window reporting are configured for:
 
-The current script processes the configured tables one at a time. A failure for one table is recorded, and the loop continues to the next configured table.
+| Source table | Timestamp column |
+|---|---|
+| `sale` | `sold_at` |
+| `oil_sale` | `sold_at` |
+| `expense` | `expense_date` |
 
-Data cleaning, standardization, and business calculations are outside the scope of this extraction stage.
+The extraction code checks for the presence of the required columns. It does not explicitly validate foreign-key relationships between tables.
 
 ---
 
-# Extraction Metadata and Log Specification
+# 3. Extraction Strategy and Rules
 
-The extraction script creates one run ID for each execution of `extract_to_csv()` and records one audit entry for each configured source table.
+## 3.1 Full-Table Extraction
 
-The audit entries are appended to the local file:
+For each configured table, the script reads all rows using `SELECT *` and writes the resulting DataFrame to `handover/<table_name>.csv`.
+
+The extraction does not filter by date or use a last-extracted timestamp. Each run therefore replaces the corresponding staged CSV with the current full-table result.
+
+## 3.2 Row Quality Checks
+
+For each table, the script builds a row-level flag mask. A row is flagged when one or more of the following conditions occur:
+
+- Its `id` value is null.
+- Its `id` value is duplicated after the first occurrence.
+- A non-null value in a configured numeric column cannot be converted to a numeric value.
+- A configured timestamp value cannot be parsed as a datetime.
+
+The timestamp checks use `pandas.to_datetime(..., utc=True, errors="coerce")`. A missing or invalid timestamp is flagged for tables with a configured timestamp column.
+
+These checks identify rows that need downstream quarantine handling. When the table remains below the error-rate threshold, the complete DataFrame is written to CSV, including flagged rows. The manifest records the number of flagged rows and marks the table as needing quarantine. The extraction script does not remove those rows from the CSV or write them to a separate quarantine file.
+
+## 3.3 Error-Rate Threshold
+
+The configured maximum error rate is **5%** per table.
+
+The script calculates:
+
+```text
+error_rate = flagged_rows / records_read
+```
+
+For a non-empty table, extraction is blocked when the error rate is **5% or higher**. If the table is blocked, its staged CSV is removed if it exists, and the table is recorded as `BLOCKED` in the manifest.
+
+For an empty table, the code sets the error rate to `1.0`. Consequently, an empty table reaches the threshold and is blocked.
+
+## 3.4 Essential Tables
+
+The script identifies `sale` and `fuel` as essential tables.
+
+An essential table is blocked if it has no valid candidate rows after the row-quality checks. A failure in either essential table causes `extract_to_csv()` to return `False`. A failure in a non-essential table is recorded, while extraction continues for the remaining configured tables.
+
+## 3.5 Repeated Runs and Output Replacement
+
+The output CSV filenames are fixed. A later successful extraction overwrites the previous CSV for that table. The manifest is also written to the same path and replaced on each run. The audit log, in contrast, is appended to.
+
+---
+
+# 4. Pre-Extraction Validation Checks
+
+The script performs the following checks before or during extraction:
+
+| Check | Target | Actual behavior |
+|---|---|---|
+| Source connectivity | `gastokita.db` | Checks that the file exists, is readable, and accepts a read-only SQLite connection. |
+| Required tables | Nine configured source tables | Checks each table against the names returned by `sqlite_master`. A missing table is blocked. |
+| Required columns | `REQUIRED_COLUMNS` | Checks that every configured required column exists in the DataFrame. Missing columns block that table. |
+| Primary key and row quality | `id`, numeric columns, mapped timestamp columns | Flags null or duplicate IDs, invalid non-null numeric values, and invalid timestamps. |
+| Record counts | Rows returned by the query | Records `records_read`; records the full row count as extracted when staging succeeds. |
+| Error-rate threshold | Each table | Blocks a table when its flagged-row ratio is at least 5%. |
+| Essential-table content | `sale` and `fuel` | Blocks an essential table if it has zero valid candidate rows. |
+
+If the database connectivity check fails, the script writes a database-level failure audit entry and returns `False` without proceeding to the table loop.
+
+A table-level failure does not automatically stop attempts to extract the remaining tables.
+
+---
+
+# 5. Post-Extraction Validation and Reconciliation
+
+The script records extraction counts and validation results for each table.
+
+- `records_read` is the number of rows returned by the SQLite query.
+- `records_extracted` is set to the full DataFrame row count when the CSV is successfully written.
+- `records_rejected` is set to zero on successful staging. When the error-rate threshold or essential-table check blocks a table, it is set to the number of rows read.
+
+The script does not independently reopen each CSV and compare its row count with the source. Therefore, the recorded counts are operational tracking values, not a separate source-to-file reconciliation test.
+
+The manifest records, for each table:
+
+- Extraction status (`EXTRACTED` or `BLOCKED`)
+- Whether downstream quarantine is needed
+- Number of flagged rows
+- Number of rows read
+- Calculated error rate
+- Failure reason when blocked
+
+The extraction stage does not perform business-level reconciliation, financial calculations, or foreign-key relationship checks. Those activities are outside the checks implemented in this script.
+
+---
+
+# 6. Extraction Metadata and Log Specification
+
+## 6.1 Audit Log
+
+The script appends one audit entry for each configured table to:
 
 ```text
 logs/extraction.log
 ```
 
-The log directory is created automatically if it does not exist.
+The log directory is created automatically when needed. A database connectivity failure also produces a database-level audit entry.
 
-## 1. Metadata Fields
+Each audit entry contains:
 
-| Field | Purpose | Example / format |
-|---|---|---|
-| `run_id` | Identifies the extraction execution | `RUN-A1B2C3D4` |
-| `table_name` | Identifies the source table being extracted | `sale` |
-| `start_time` | Records when extraction of the table begins | UTC ISO 8601 timestamp |
-| `end_time` | Records when extraction of the table finishes | UTC ISO 8601 timestamp |
-| `status` | Indicates whether the table extraction succeeded or failed | `SUCCESS` / `FAILED` |
-| `records_read` | Number of rows returned by the query | Integer |
-| `records_extracted` | Number of rows written to the CSV output | Integer |
-| `records_rejected` | Number of rows rejected during extraction | `0` in the current implementation |
-| `extraction_window` | Reports the observed timestamp range or indicates a full-table extraction | Timestamp range or `FULL_TABLE_DUMP` |
-| `validation_results` | Records the basic extraction outcome | `PASS` / `FAIL` / `PENDING` |
-| `error_message` | Stores the exception text when an extraction fails | Error text or `None` |
-| `duration_seconds` | Records the time taken for the table extraction | Decimal seconds |
-
-The timestamps used for the start and end times are generated in UTC. The `extraction_window` field is not a configured start/end filter. It reports the minimum and maximum timestamps found for mapped timestamp fields; otherwise, it reports `FULL_TABLE_DUMP`.
-
-## 2. Use of Metadata and Logs
-
-The local audit log supports:
-
-- **Monitoring:** Reviewing which tables completed and how many rows were extracted.
-- **Troubleshooting:** Reviewing the exception message for a failed table.
-- **Auditing:** Identifying the run and table associated with an extraction result.
-- **Performance review:** Comparing the recorded extraction durations.
-
-The log is currently a text file on the machine running the extraction script. The script does not currently write extraction logs to a Supabase logging table.
-
----
-
-# Log Retention and Access
-
-| Requirement | Current specification |
+| Field | Purpose |
 |---|---|
-| Log storage location | Local `logs/extraction.log` file |
-| Retention period | No automatic retention or deletion policy is implemented in the current script |
-| Access | Access is controlled by permissions on the machine and directory where the script runs |
-| Archiving | Not implemented |
-| Deletion | Logs are appended to the file; the script does not automatically delete old entries |
+| `run_id` | Identifies the extraction run |
+| `table_name` | Identifies the table or database-level operation |
+| `start_time` | Start timestamp in UTC ISO 8601 format |
+| `end_time` | End timestamp in UTC ISO 8601 format |
+| `status` | `SUCCESS` or `FAILED` |
+| `records_read` | Number of rows returned by the query |
+| `records_extracted` | Number of rows staged to CSV |
+| `records_rejected` | Rejection count recorded by the current logic |
+| `extraction_window` | Observed timestamp range or `FULL_TABLE_DUMP` |
+| `validation_results` | Validation outcome or failure description |
+| `error_message` | Error detail, or `None` |
+| `duration_seconds` | Time spent on the table operation |
 
-The log file should be retained while it is needed for monitoring, troubleshooting, or auditing. A retention period and archiving process may be defined when the extraction service is deployed in its intended environment.
+The run ID is generated once per call to `extract_to_csv()`. Timestamps in the audit log and manifest are generated using UTC.
 
-The current code does not implement automatic log rotation or deletion.
+## 6.2 Extraction Manifest
+
+The script writes a JSON manifest to:
+
+```text
+handover/extraction_manifest.json
+```
+
+The manifest contains the extraction run ID, generation timestamp, source database path, maximum error rate, list of blocked tables, list of tables needing quarantine, and per-table results.
+
+The manifest is overwritten on each extraction run. It is intended to provide run-level and table-level information to the transformation stage.
 
 ---
 
-# Extraction Data Contract and Naming Convention
+# 7. Log Retention, Rejected Data, and Access
 
-## 1. Output Structure
-
-The extraction output consists of one CSV file per configured source table. The CSV file contains the columns returned by the source table's `SELECT *` query.
-
-| Source table | Output file |
+| Requirement | Current implementation |
 |---|---|
-| `sale` | `raw_data/sale.csv` |
-| `oil_sale` | `raw_data/oil_sale.csv` |
-| `fuel` | `raw_data/fuel.csv` |
-| `oil_product` | `raw_data/oil_product.csv` |
-| `fuel_sale_batch` | `raw_data/fuel_sale_batch.csv` |
-| `fuel_batch` | `raw_data/fuel_batch.csv` |
-| `expense` | `raw_data/expense.csv` |
-| `restockLog` | `raw_data/restockLog.csv` |
-| `oil_restock_log` | `raw_data/oil_restock_log.csv` |
+| Audit log location | Local `logs/extraction.log` |
+| Log behavior | Appends new audit entries |
+| Automatic retention or deletion | Not implemented |
+| Log rotation or archiving | Not implemented |
+| Access control | Depends on operating-system permissions for the machine and directory |
+| Rejected-row storage | No separate rejected-row or quarantine file is created by this script |
+| Flagged-row information | Count and quarantine indicator are recorded in the JSON manifest |
 
-The output directory is `raw_data`. It is created automatically if it does not exist.
+When a table is below the 5% threshold but contains flagged rows, the entire DataFrame is still exported. The manifest indicates that the table needs quarantine handling in the transformation stage. If a table reaches the threshold, its CSV is removed and the table is marked as blocked.
 
-## 2. Naming Convention
-
-- Output files use the source table name with the `.csv` extension.
-- Source column names are preserved as returned by the database.
-- The current extraction script does not rename columns or convert source data types.
-- Each extraction run writes to the same table-specific file path. A subsequent run overwrites the previous CSV file for that table.
-- The run ID is recorded in the audit log but is not currently included in the CSV filename.
-
-## 3. Schema Consistency
-
-Because the extraction uses `SELECT *`, the output schema follows the current source table schema. If a source column is added, removed, or renamed, the CSV structure may change.
-
-The current script does not compare the source schema against a predefined data contract. Unexpected schema changes should therefore be identified during review or in a later validation enhancement before the data is used for transformation.
-
-No source-to-standardized column mapping is applied during extraction. Standardization and field mapping belong to the Transformation Stage unless explicitly required by the extraction process.
+The script does not automatically delete old audit entries or enforce a retention period.
 
 ---
 
-# Extraction Acceptance and Handover Rules
+# 8. Extraction Acceptance, Rollback, and Completion Rules
 
-The current script records the extraction outcome for each source table. The following rules describe how the current output should be interpreted before it is handed to the Transformation Stage.
+| Condition | Current behavior |
+|---|---|
+| Database file is missing or unreadable | A database-level failure is logged and the extraction function returns `False`. |
+| A configured table is missing or cannot be read | That table is marked `BLOCKED`; processing continues with the next table. |
+| Required columns are missing | That table is marked `BLOCKED`. |
+| Error rate is at least 5% | The table is blocked and its staged CSV is removed if present. |
+| An essential table has no valid candidate rows | The table is blocked; the overall function returns `False`. |
+| A non-essential table fails | The failure is recorded; other tables are still processed. |
+| A table passes its checks and CSV writing succeeds | The table is marked `EXTRACTED` in the manifest and `SUCCESS` in its audit entry. |
 
-| Condition | Acceptance decision | Pipeline action |
-|---|---|---|
-| A table query succeeds and its CSV file is written | Extraction `SUCCESS` | The table's CSV file is available in `raw_data` for review and possible handover. |
-| A table query fails | Extraction `FAILED` | The exception is recorded in the audit log. The script continues to the next table. The failed table must be re-extracted after the issue is resolved. |
-| CSV writing fails | Extraction `FAILED` | The exception is recorded in the audit log. The affected output must be checked before it is used. |
-| All configured tables complete successfully | All table extractions report `SUCCESS` | The extraction output may be handed to the Transformation Stage, subject to review of the run log. |
-| One or more tables fail | Partial extraction run | Do not treat the full set of output files as a complete extraction package. Review the log and re-run the affected extraction after resolving the problem. |
+The script does not implement a transaction spanning all CSV files, automatic restoration of previously overwritten CSVs, or a separate global approval status. A failed table does not roll back CSV files already written for other tables.
 
-### Handover Package
-
-The extraction stage produces:
-
-1. CSV files in the `raw_data` directory.
-2. The local audit log in `logs/extraction.log`.
-3. Per-table extraction status, record counts, timestamp range information when available, duration, and error information.
-
-The current script does not implement automatic retries, quarantine handling, or a centralized overall approval status. These are not represented as implemented features in this documentation.
+The function returns `False` when source connectivity fails or an essential table fails. Otherwise, it returns `True`, even if one or more non-essential tables were blocked. The blocked-table list in the manifest and the audit log must therefore be reviewed before treating the full extraction package as complete.
 
 ---
 
-# Common Extraction Problems and Mitigation
+# 9. Common Extraction Problems and Mitigation
 
-| Problem | Possible cause | Impact on extraction | Mitigation |
+| Problem | Possible cause | Impact | Mitigation |
 |---|---|---|---|
-| Database connection failure | Incorrect `DATABASE_URL`, unavailable database, network issue, or invalid credentials | The affected table cannot be extracted | Verify the environment variable, database availability, and credentials, then run the extraction again. |
-| Source table not found | Table name mismatch or schema change | The query fails for the affected table | Confirm the exact table name in PostgreSQL and update `SOURCE_TABLES` if necessary. |
-| Permission denied | Database role lacks read access to a source table | The affected table cannot be retrieved | Confirm that the database role has the required read permissions. |
-| Source schema changes | A table's columns or types are modified | CSV structure may differ from what downstream processing expects | Review the source schema and update the pipeline or transformation mapping as required. |
-| Large table extraction | Full-table extraction retrieves all available rows | Longer execution time and larger CSV files | Monitor file sizes and execution duration. Consider incremental extraction only after implementing and documenting the required timestamp filtering logic. |
-| CSV output failure | Directory permissions, disk space, or interrupted file writing | A table's output may be missing or incomplete | Check the output directory, available disk space, and the recorded error; then rerun the extraction. |
-| Scheduled run does not occur | The Python process or host is not running at the scheduled time | The weekly extraction is missed | Keep the host and extraction process running, or use an appropriate persistent scheduler environment. |
-| Timestamp metadata is unavailable | A mapped timestamp column is absent or the table has no rows | The log reports `FULL_TABLE_DUMP` instead of a timestamp range | Confirm the source schema and mapping. The current metadata does not apply a date filter. |
-| Timestamp mapping mismatch for expenses | `SOURCE_TABLES` contains `expense`, while `TIMESTAMP_COLUMNS` contains `expenses` | The `expense` table does not receive timestamp-range reporting from the current mapping | Align the mapping key with the actual table name after confirming the timestamp column in the source schema. |
+| SQLite database not found or unreadable | `gastokita.db` is missing, path is incorrect, or file permissions prevent reading | Extraction stops before table processing | Confirm the database file is in the expected working directory and is readable. |
+| Source table is missing | Table name differs from `SOURCE_TABLES` or database schema changed | The affected table is blocked | Verify the table name in the SQLite database and update the configuration if appropriate. |
+| Required column is missing | Source schema changed or expected field is unavailable | The affected table is blocked | Compare the table schema with `REQUIRED_COLUMNS` and update the code or source schema as appropriate. |
+| Duplicate or null IDs | Source records contain missing or repeated primary-key values | Rows are flagged; a table may be blocked if the threshold is reached | Review the affected source records and resolve the underlying data issue. |
+| Invalid numeric value | A configured numeric field contains a non-numeric, non-null value | Rows are flagged for downstream quarantine | Review the source value and correct it or handle it in the transformation stage. |
+| Invalid timestamp | A mapped timestamp cannot be parsed | The affected row is flagged | Check the source timestamp value and expected format. |
+| Error rate reaches 5% | Too many rows are flagged in one table | The table is blocked and its staged CSV is removed | Review the flagged-row causes and rerun after resolving the data-quality issue. |
+| Essential table has no valid rows | `sale` or `fuel` is empty or all its rows are flagged | The extraction function returns `False` | Verify the source data and essential-table availability. |
+| CSV output failure | Directory permissions, disk space, or file access issue | The affected table is marked as failed | Check the `handover/` directory, available disk space, and audit log. |
+| Scheduled extraction does not occur | The Python process or host is not running at the scheduled time | The scheduled run is missed | Keep the host and extraction process running, or configure an appropriate persistent execution environment. |
+| Manifest is unavailable or outdated | The extraction did not reach manifest creation or the manifest path cannot be written | Downstream processing may lack current run metadata | Check the extraction output and filesystem permissions, then rerun after resolving the issue. |
 
 ---
 
 ## Summary
 
-The current GAStoKITA extraction implementation performs full-table extraction from the configured PostgreSQL source tables. It writes each table's results to a CSV file in `raw_data` and appends a per-table audit report to `logs/extraction.log`.
+The GAStoKITA extraction script reads nine configured tables from the local `gastokita.db` SQLite database using read-only connections. It performs required-table and required-column checks, flags rows with null or duplicate IDs, invalid numeric values, or invalid timestamps, and enforces a 5% per-table error-rate threshold. Successful table results are written as CSV files in `handover/`, while run and table details are recorded in `handover/extraction_manifest.json` and `logs/extraction.log`.
 
-The script schedules extraction every Sunday at 12:00 AM through APScheduler. A successful extraction status indicates that the query and CSV export completed without an exception. More advanced checks—such as primary key uniqueness, required-field completeness, foreign-key validation, and source-to-output count reconciliation—are not currently implemented.
+The script performs one extraction immediately when launched and then schedules subsequent extractions every Sunday at 12:00 AM using the Asia/Manila timezone. The Python process must remain running for scheduled executions. Flagged rows in tables below the threshold remain in the staged CSV and are identified in the manifest for downstream quarantine handling; tables reaching the threshold are blocked.
 
-The CSV files and audit log form the output of the Extraction Stage and provide the inputs and traceability information for the Transformation Stage.
+The CSV files, manifest, and audit log provide the extracted data and traceability information for the Transformation Stage.
