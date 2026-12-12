@@ -5,4 +5,6 @@ pipeline/template.py
 transformed/
 analytics_output/
 analytics.db
-pipeline/load.py
+quarantine/
+handover/
+gastokita.db
