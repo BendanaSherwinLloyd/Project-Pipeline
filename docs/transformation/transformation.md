@@ -221,9 +221,9 @@ The code does not define retention, archival, deletion, or access-control polici
 
 ## 11. Scheduling and Execution
 
-The script uses APScheduler's `BackgroundScheduler` and configures `compute_analytics()` with a cron trigger for Sunday at 00:00 (12:00 AM). No explicit scheduler timezone is configured, so the scheduler uses its host/environment timezone configuration. Reporting-window calculations use UTC, while peak-hour and heatmap grouping uses Philippine time.
+The script uses APScheduler's `BackgroundScheduler` with the `Asia/Manila` timezone and schedules `compute_analytics()` using a cron trigger for Sunday at 00:00 (12:00 AM). The transformation does not run immediately when the script starts; it waits for the next scheduled Sunday midnight execution.
 
-The main program remains active in a loop using `time.sleep(1)`. The Python process and host machine must remain running for the scheduled job to execute. Ctrl+C or a system exit triggers scheduler shutdown.
+The main program remains active in a loop using `time.sleep(1)` so the scheduler can run at the scheduled time. The Python process and host machine must remain running for the scheduled job to execute. Ctrl+C or a system exit triggers scheduler shutdown. Reporting-window calculations use UTC, while peak-hour and demand-heatmap grouping uses Philippine time.
 
 ## 12. Handover Decision Rules
 
@@ -265,5 +265,4 @@ The GAStoKITA Transformation Stage reads seven extracted CSV files, validates th
 The script generates six analytical outputs: weekly net profit summary, weekly attendant rankings, weekly fuel consumption share, weekly product profit margins, weekly peak hours, and weekly demand heatmap. The time-based outputs use Philippine local time for hour and weekday grouping. Each metric is exported to a CSV file in `analytics_output/` and receives an individual audit entry in `logs/transformation.log`.
 
 The process is scheduled for Sunday at 12:00 AM using APScheduler and requires the Python process to remain active. The resulting prepared and analytical CSV files are intended for the separate Loading Stage; this script does not load data into a database.
-
 The implementation provides basic structural checks, null-key removal, date conversion, metric calculations, CSV export, and per-metric audit logging. It does not yet provide comprehensive profiling, duplicate and numeric validation, complete relationship checks, rejected-record counting, quarantine storage, parent extraction lineage, or batch-level approval. These limitations should be considered when reviewing the outputs before Loading.
